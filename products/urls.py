@@ -1,9 +1,23 @@
 from django.urls import path
-from .views import ProductListCreateView, ProductDetailUpdateDeleteView, FetchProductsFromAPI, ProductListView
+
+from .views import (
+    CatalogMetaView,
+    CategoriesView,
+    DashboardStatsView,
+    MyProductsView,
+    ProductCreateView,
+    ProductDetailView,
+    ProductListView,
+    ProductManageView,
+)
 
 urlpatterns = [
-    path('', ProductListCreateView.as_view(), name='product-list-create'),
-    path('<int:pk>/', ProductDetailUpdateDeleteView.as_view(), name='product-detail-update-delete'),
-    path('fetch_products/', FetchProductsFromAPI.as_view(), name='fetch-products'),
-    path('list/', ProductListView.as_view(), name='product-list'),
+    path('', ProductListView.as_view(), name='product-list'),
+    path('create/', ProductCreateView.as_view(), name='product-create'),
+    path('mine/', MyProductsView.as_view(), name='my-products'),
+    path('categories/', CategoriesView.as_view(), name='product-categories'),
+    path('meta/', CatalogMetaView.as_view(), name='catalog-meta'),
+    path('stats/', DashboardStatsView.as_view(), name='dashboard-stats'),
+    path('<int:pk>/', ProductDetailView.as_view(), name='product-detail'),
+    path('<int:pk>/manage/', ProductManageView.as_view(), name='product-manage'),
 ]

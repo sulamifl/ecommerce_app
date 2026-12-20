@@ -1,94 +1,129 @@
-from rest_framework import generics, status, permissions
 from django.contrib.auth import get_user_model
-from .serializers import UserSerializer, RegisterSerializer
-from rest_framework.permissions import AllowAny, IsAuthenticated
-from rest_framework.response import Response
-from rest_framework.views import APIView
-from django.contrib.auth.hashers import make_password
+from django.core.exceptions import ObjectDoesNotExist
 from django.http import JsonResponse
 from django.views.decorators.csrf import csrf_exempt
-import json
-import requests
-from .utils import fetch_location
-from .serializers import ChangePasswordSerializer
-from django.contrib import messages
+from rest_framework import generics, permissions, status
+from rest_framework.response import Response
+from rest_framework.views import APIView
+from rest_framework_simplejwt.views import (
+    TokenObtainPairView,
+    TokenRefreshView as BaseTokenRefreshView,
+)
+from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
 
+from .serializers import (
+    ChangePasswordSerializer,
+    RegisterSerializer,
+    UserSerializer,
+    tokens_for_user,
+)
+from .utils import fetch_location
+import json
 
 User = get_user_model()
 
-class UserDetailUpdateDeleteView(generics.RetrieveUpdateDestroyAPIView):
-    queryset = User.objects.all()
-    serializer_class = UserSerializer
-    permission_classes = [IsAuthenticated]
 
-    def get_object(self):
-        return self.request.user
-        print("User authenticated:", self.request.user.is_authenticated)
-        print("User:", self.request.user)
+class LoginSerializer(TokenObtainPairSerializer):
+    """JWT login that also returns the current user profile."""
 
-    def put(self, request, *args, **kwargs):
-        user = self.get_object()
-        serializer = self.serializer_class(user, data=request.data, partial=True)
-        serializer.is_valid(raise_exception=True)
-        serializer.save()
-        messages.success(request, 'Профиль успешно обновлен.')
-        return Response(serializer.data)
+    def validate(self, attrs):
+        data = super().validate(attrs)
+        data['user'] = UserSerializer(self.user).data
+        return data
 
-    def update(self, request, *args, **kwargs):
-        user = self.get_object()
-        serializer = self.serializer_class(user, data=request.data, partial=True)
-        serializer.is_valid(raise_exception=True)
-        serializer.save()
-        messages.success(request, 'Профиль успешно обновлен.')
-        return Response(serializer.data)
 
-    def destroy(self, request, *args, **kwargs):
-        user = self.get_object()
-        user.delete()
-        messages.success(request, 'Профиль успешно удален.')
-        return Response(status=204)
+class LoginView(TokenObtainPairView):
+    serializer_class = LoginSerializer
+
+
+class TokenRefreshView(BaseTokenRefreshView):
+    """Refresh JWT, returning 401 instead of 500 if the user no longer exists."""
+
+    def post(self, request, *args, **kwargs):
+        try:
+            return super().post(request, *args, **kwargs)
+        except ObjectDoesNotExist:
+            return Response(
+                {
+                    'detail': 'Сессия недействительна. Войдите снова.',
+                    'code': 'user_not_found',
+                },
+                status=status.HTTP_401_UNAUTHORIZED,
+            )
+
 
 class RegisterView(generics.CreateAPIView):
     queryset = User.objects.all()
     serializer_class = RegisterSerializer
-    permission_classes = [AllowAny]
+    permission_classes = [permissions.AllowAny]
 
-class ChangePasswordView(generics.UpdateAPIView):
-    serializer_class = ChangePasswordSerializer
-    model = User
-    permission_classes = (permissions.IsAuthenticated,)
+    def create(self, request, *args, **kwargs):
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        user = serializer.save()
+        return Response(
+            {
+                'user': UserSerializer(user).data,
+                **tokens_for_user(user),
+            },
+            status=status.HTTP_201_CREATED,
+        )
 
-    def get_object(self, queryset=None):
+
+class MeView(generics.RetrieveUpdateDestroyAPIView):
+    serializer_class = UserSerializer
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get_object(self):
         return self.request.user
 
     def update(self, request, *args, **kwargs):
-        self.object = self.get_object()
-        serializer = self.get_serializer(data=request.data)
+        response = super().update(request, *args, **kwargs)
+        return Response(UserSerializer(self.request.user).data)
 
-        if serializer.is_valid():
-            if not self.object.check_password(serializer.data.get("old_password")):
-                return Response({"old_password": ["Неправильный пароль."]}, status=status.HTTP_400_BAD_REQUEST)
+    def destroy(self, request, *args, **kwargs):
+        self.request.user.delete()
+        return Response(status=status.HTTP_204_NO_CONTENT)
 
-            self.object.set_password(serializer.data.get("new_password"))
-            self.object.save()
-            response = {
-                'status': 'success',
-                'message': 'Пароль успешно обновлен.',
-            }
-            messages.success(request, 'Пароль успешно обновлен.')
-            return Response(response)
 
-        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+class SellersListView(APIView):
+    """List of users that can own products (used by the admin product form)."""
+
+    permission_classes = [permissions.IsAdminUser]
+
+    def get(self, request):
+        users = User.objects.filter(
+            role__in=[User.SELLER, User.ADMIN]
+        ).order_by('username')
+        return Response(
+            [
+                {'id': u.id, 'username': u.username, 'display_name': u.display_name}
+                for u in users
+            ]
+        )
+
+
+class ChangePasswordView(APIView):
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, *args, **kwargs):
+        serializer = ChangePasswordSerializer(
+            data=request.data, context={'request': request}
+        )
+        serializer.is_valid(raise_exception=True)
+        request.user.set_password(serializer.validated_data['new_password'])
+        request.user.save(update_fields=['password'])
+        return Response({'message': 'Пароль успешно обновлён.'})
+
 
 @csrf_exempt
 def location_view(request):
     if request.method == 'POST':
-        body = json.loads(request.body.decode('utf-8'))
-        ip_address = body.get('ip', '127.0.0.1')
-        location_data = fetch_location(ip_address)
-        return JsonResponse(location_data)
+        try:
+            body = json.loads(request.body.decode('utf-8') or '{}')
+        except json.JSONDecodeError:
+            body = {}
+        ip_address = body.get('ip') or request.META.get('REMOTE_ADDR', '127.0.0.1')
     else:
         ip_address = request.META.get('REMOTE_ADDR', '127.0.0.1')
-        location_data = fetch_location(ip_address)
-        return JsonResponse(location_data)
-
+    return JsonResponse(fetch_location(ip_address))
